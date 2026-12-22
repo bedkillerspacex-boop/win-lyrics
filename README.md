@@ -13,3 +13,7 @@ dotnet publish win-lyrics.csproj -c Release -r win-x64 --self-contained true -p:
 ```
 
 The standalone single-file executable will be generated at `publish/win-lyrics.exe` (no .NET SDK or Runtime required on target machines).
+
+## License
+
+Licensed under the [MITNC (MIT + No Claude)](./LICENSE) license.
