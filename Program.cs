@@ -23,6 +23,8 @@ nint schedPtr = 0;
 string? cachedId = null;
 string cachedTitle = "";
 string cachedArtist = "";
+bool metaLoaded = false;
+int metaRetries = 0;
 string? lastLog = null;
 
 void LogErrorOnce(string message)
@@ -44,6 +46,8 @@ void Detach(string? reason = null)
     cachedId = null;
     cachedTitle = "";
     cachedArtist = "";
+    metaLoaded = false;
+    metaRetries = 0;
 }
 
 bool TryAttach()
@@ -59,91 +63,95 @@ bool TryAttach()
     var keepAttached = false;
     string? failure = null;
 
-    foreach (var p in processes)
+    try
     {
-        var ownedByState = false;
-        try
+        foreach (var p in processes)
         {
-            if (attachedProc != null && !attachedProc.HasExited && p.Id == attachedProc.Id && mem != null && audioPtr != 0 && schedPtr != 0)
-            {
-                keepAttached = true;
-                return true;
-            }
-
-            nint baseAddr = 0;
-            var modules = p.Modules;
             try
             {
-                foreach (ProcessModule m in modules)
+                if (attachedProc != null && !attachedProc.HasExited && p.Id == attachedProc.Id && mem != null && audioPtr != 0 && schedPtr != 0)
                 {
-                    if (string.Equals(m.ModuleName, "cloudmusic.dll", StringComparison.OrdinalIgnoreCase))
+                    keepAttached = true;
+                    return true;
+                }
+
+                nint baseAddr = 0;
+                var modules = p.Modules;
+                try
+                {
+                    foreach (ProcessModule m in modules)
                     {
-                        baseAddr = m.BaseAddress;
-                        break;
+                        if (string.Equals(m.ModuleName, "cloudmusic.dll", StringComparison.OrdinalIgnoreCase))
+                        {
+                            baseAddr = m.BaseAddress;
+                            break;
+                        }
                     }
                 }
+                finally
+                {
+                    foreach (ProcessModule m in modules) m.Dispose();
+                }
+
+                if (baseAddr == 0) continue;
+
+                var pm = new ProcessMemory(p.Id);
+                if (!pm.IsValid)
+                {
+                    var err = pm.OpenError;
+                    pm.Dispose();
+                    failure = $"OpenProcess failed for cloudmusic pid={p.Id} (win32={err})";
+                    continue;
+                }
+
+                if (!pm.TryReadTextSection(baseAddr, out var textStart, out var textBlock))
+                {
+                    pm.Dispose();
+                    failure = $"Failed to read cloudmusic.dll .text section (pid={p.Id}, win32={Marshal.GetLastWin32Error()})";
+                    continue;
+                }
+
+                if (!ProcessMemory.FindPattern(textBlock, textStart, AudioPlayerPattern, out var app))
+                {
+                    pm.Dispose();
+                    failure = $"AudioPlayerPattern not found in cloudmusic.dll (pid={p.Id}; version may be unsupported)";
+                    continue;
+                }
+
+                if (!ProcessMemory.FindPattern(textBlock, textStart, AudioSchedulePattern, out var asp))
+                {
+                    pm.Dispose();
+                    failure = $"AudioSchedulePattern not found in cloudmusic.dll (pid={p.Id}; version may be unsupported)";
+                    continue;
+                }
+
+                if (!pm.TryReadInt32(app + 3, out var apRel) || !pm.TryReadInt32(asp + 4, out var spRel))
+                {
+                    pm.Dispose();
+                    failure = $"Failed to read RIP-relative offsets in cloudmusic.dll (pid={p.Id}, win32={Marshal.GetLastWin32Error()})";
+                    continue;
+                }
+
+                Detach(null);
+                audioPtr = app + 3 + apRel + sizeof(int);
+                schedPtr = asp + 4 + spRel + sizeof(int);
+                mem = pm;
+                attachedProc = p;
+                keepAttached = true;
+                lastLog = null;
+                return true;
             }
-            finally
+            catch (Exception ex)
             {
-                foreach (ProcessModule m in modules) m.Dispose();
+                failure = $"Attach error for cloudmusic pid={p.Id}: {ex.Message}";
             }
-
-            if (baseAddr == 0) continue;
-
-            var pm = new ProcessMemory(p.Id);
-            if (!pm.IsValid)
-            {
-                var err = pm.OpenError;
-                pm.Dispose();
-                failure = $"OpenProcess failed for cloudmusic pid={p.Id} (win32={err})";
-                continue;
-            }
-
-            if (!pm.TryReadTextSection(baseAddr, out var textStart, out var textBlock))
-            {
-                pm.Dispose();
-                failure = $"Failed to read cloudmusic.dll .text section (pid={p.Id}, win32={Marshal.GetLastWin32Error()})";
-                continue;
-            }
-
-            if (!ProcessMemory.FindPattern(textBlock, textStart, AudioPlayerPattern, out var app))
-            {
-                pm.Dispose();
-                failure = $"AudioPlayerPattern not found in cloudmusic.dll (pid={p.Id}; version may be unsupported)";
-                continue;
-            }
-
-            if (!ProcessMemory.FindPattern(textBlock, textStart, AudioSchedulePattern, out var asp))
-            {
-                pm.Dispose();
-                failure = $"AudioSchedulePattern not found in cloudmusic.dll (pid={p.Id}; version may be unsupported)";
-                continue;
-            }
-
-            if (!pm.TryReadInt32(app + 3, out var apRel) || !pm.TryReadInt32(asp + 4, out var spRel))
-            {
-                pm.Dispose();
-                failure = $"Failed to read RIP-relative offsets in cloudmusic.dll (pid={p.Id}, win32={Marshal.GetLastWin32Error()})";
-                continue;
-            }
-
-            Detach(null);
-            audioPtr = app + 3 + apRel + sizeof(int);
-            schedPtr = asp + 4 + spRel + sizeof(int);
-            mem = pm;
-            attachedProc = p;
-            ownedByState = true;
-            keepAttached = true;
-            lastLog = null;
-            return true;
         }
-        catch (Exception ex)
+    }
+    finally
+    {
+        foreach (var proc in processes)
         {
-            failure = $"Attach error for cloudmusic pid={p.Id}: {ex.Message}";
-        }
-        finally
-        {
-            if (!ownedByState) p.Dispose();
+            if (!ReferenceEquals(proc, attachedProc)) proc.Dispose();
         }
     }
 
@@ -153,10 +161,16 @@ bool TryAttach()
 
 void LoadMeta(string songId)
 {
-    if (string.Equals(songId, cachedId, StringComparison.Ordinal)) return;
-    cachedId = songId;
-    cachedTitle = "";
-    cachedArtist = "";
+    if (!string.Equals(songId, cachedId, StringComparison.Ordinal))
+    {
+        cachedId = songId;
+        cachedTitle = "";
+        cachedArtist = "";
+        metaLoaded = false;
+        metaRetries = 0;
+    }
+    if (metaLoaded || metaRetries >= 15) return;
+    metaRetries++;
     try
     {
         if (!File.Exists(playlistPath))
@@ -181,6 +195,7 @@ void LoadMeta(string songId)
                 }
                 cachedArtist = string.Join(",", names);
             }
+            metaLoaded = true;
             return;
         }
     }
