@@ -178,7 +178,8 @@ void LoadMeta(string songId)
             LogErrorOnce($"playingList not found at {playlistPath}");
             return;
         }
-        using var doc = JsonDocument.Parse(File.ReadAllText(playlistPath));
+        using var fs = new FileStream(playlistPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var doc = JsonDocument.Parse(fs);
         if (!doc.RootElement.TryGetProperty("list", out var list) || list.ValueKind != JsonValueKind.Array) return;
         foreach (var item in list.EnumerateArray())
         {
